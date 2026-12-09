@@ -1,0 +1,36 @@
+name: Aggiorna Statistiche Fantacalcio
+
+on:
+  schedule:
+    # Ogni lunedì e venerdì alle 08:00 UTC (09:00 ora italiana)
+    - cron: '0 8 * * 1,5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-stats:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Scarica repository
+        uses: actions/checkout@v4
+
+      - name: Imposta Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Installa dipendenze
+        run: pip install requests openpyxl
+
+      - name: Esegui aggiornamento
+        run: python update_stats.py
+
+      - name: Salva stats_aggiornate.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add stats_aggiornate.json
+          git diff --staged --quiet || git commit -m "Aggiornamento automatico statistiche"
+          git push
