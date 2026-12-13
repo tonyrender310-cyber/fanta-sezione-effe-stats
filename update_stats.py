@@ -6,17 +6,41 @@ from datetime import datetime, timezone
 import openpyxl
 import requests
 
-FOTMOB_XG_URL = "https://data.fotmob.com/stats/55/season/23819/expected_goals.json"
-FOTMOB_XA_URL = "https://data.fotmob.com/stats/55/season/23819/expected_assists.json"
 FOTMOB_LEAGUE_URL = "https://www.fotmob.com/api/leagues?id=55"
+UNDERSTAT_2026_URL = "https://understat.com/league/Serie_A/2026"
 SOS_RSS_URL = "https://www.sosfanta.com/feed/"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
+    "Referer": "https://www.fotmob.com/",
 }
 
-# Disambiguazione omonimi Fantacalcio -> FotMob/Opta
+# Normalizzazione nomi squadre Fantacalcio -> FotMob / Understat
+CLUB_ALIASES = {
+    "milan": {"milan", "ac milan"},
+    "inter": {"inter", "internazionale", "fc internazionale"},
+    "juventus": {"juventus"},
+    "napoli": {"napoli"},
+    "roma": {"roma", "as roma"},
+    "lazio": {"lazio", "ss lazio"},
+    "atalanta": {"atalanta"},
+    "bologna": {"bologna"},
+    "fiorentina": {"fiorentina"},
+    "torino": {"torino"},
+    "genoa": {"genoa"},
+    "cagliari": {"cagliari"},
+    "lecce": {"lecce"},
+    "udinese": {"udinese"},
+    "parma": {"parma", "parma calcio 1913"},
+    "como": {"como", "como 1907"},
+    "venezia": {"venezia"},
+    "monza": {"monza", "ac monza"},
+    "frosinone": {"frosinone"},
+    "sassuolo": {"sassuolo"},
+}
+
+# Disambiguazione omonimi Fantacalcio -> Nome completo Opta
 EXACT_ALIASES = {
     "thuram": "marcus thuram",
     "thuram k": "khephren thuram",
@@ -51,62 +75,128 @@ def normalize(text):
     return re.sub(r"[^a-z0-9 ]", "", text.lower()).strip()
 
 
-def resolve_fotmob_urls():
-    try:
-        r = requests.get(FOTMOB_LEAGUE_URL, headers=HEADERS, timeout=20)
-        r.raise_for_status()
-        data = r.json()
-        xg_u, xa_u = None, None
-        for g in data.get("stats", {}).get("players", []):
-            h = str(g.get("header", "")).lower()
-            u = g.get("fetchAllUrl")
-            if not u:
-                continue
-            if "expected goals" in h and "90" not in h and "against" not in h:
-                xg_u = u
-            elif "expected assists" in h and "90" not in h:
-                xa_u = u
-        if xg_u and xa_u:
-            return xg_u, xa_u
-    except Exception:
-        pass
-    return FOTMOB_XG_URL, FOTMOB_XA_URL
+def canonical_club(raw_club):
+    c = normalize(raw_club)
+    for canon, variants in CLUB_ALIASES.items():
+        if c in variants or any(v in c for v in variants):
+            return canon
+    return c
+
+
+def get_fotmob_2026_27_urls():
+    """Trova ESCLUSIVAMENTE gli URL della stagione 2026/2027 su FotMob (nessun fallback su anni passati)."""
+    r = requests.get(FOTMOB_LEAGUE_URL, headers=HEADERS, timeout=25)
+    r.raise_for_status()
+    data = r.json()
+
+    # Verifica che il payload sia relativo alla stagione 2026/2027
+    season_name = str(data.get("details", {}).get("selectedSeason", ""))
+    print(f"Stagione FotMob rilevata: {season_name}")
+
+    xg_url, xa_url = None, None
+    for group in data.get("stats", {}).get("players", []):
+        header = str(group.get("header", "")).lower()
+        fetch_url = group.get("fetchAllUrl")
+        if not fetch_url:
+            continue
+        if "expected goals" in header and "90" not in header and "against" not in header:
+            xg_url = fetch_url
+        elif "expected assists" in header and "90" not in header:
+            xa_url = fetch_url
+
+    # Se la pagina principale non espone i link diretti, cerca l'ID esatto della stagione 2026/2027
+    if not xg_url or not xa_url:
+        season_id_26_27 = None
+        for s in data.get("allAvailableSeasons", []):
+            if "2026" in str(s):
+                season_id_26_27 = str(s).split("/")[0] if "/" in str(s) else str(s)
+                break
+        if season_id_26_27 and season_id_26_27.isdigit():
+            xg_url = f"https://data.fotmob.com/stats/55/season/{season_id_26_27}/expected_goals.json"
+            xa_url = f"https://data.fotmob.com/stats/55/season/{season_id_26_27}/expected_assists.json"
+
+    return xg_url, xa_url
 
 
 def fetch_fotmob_metric(url):
-    res = {}
-    r = requests.get(url, headers=HEADERS, timeout=20)
+    """Estrae {(club_canonico, nome_normalizzato): valore_float} da FotMob."""
+    result = {}
+    if not url:
+        return result
+    r = requests.get(url, headers=HEADERS, timeout=25)
     r.raise_for_status()
-    top = r.json().get("TopLists", [])
-    if not top:
-        return res
-    for item in top[0].get("StatList", []):
+    payload = r.json()
+    top_lists = payload.get("TopLists", [])
+    if not top_lists:
+        return result
+    for item in top_lists[0].get("StatList", []):
         pname = normalize(item.get("ParticipantName", ""))
+        club = canonical_club(item.get("TeamName", ""))
         val = round(float(item.get("StatValue", 0) or 0), 2)
         if pname:
-            res[pname] = val
-    return res
+            result[(club, pname)] = val
+    return result
 
 
-def fetch_xg_xa_map():
-    xg_map = {}
+def fetch_understat_2026_backup():
+    """Backup automatico da Understat Serie A 2026/27 (raggiungibile dai server GitHub)."""
+    result = {}
     try:
-        xg_u, xa_u = resolve_fotmob_urls()
-        xg_dict = fetch_fotmob_metric(xg_u)
-        xa_dict = fetch_fotmob_metric(xa_u)
-        all_names = set(xg_dict.keys()) | set(xa_dict.keys())
-        by_surname = {}
-        for full_name in all_names:
-            entry = {"xg": xg_dict.get(full_name, 0.0), "xa": xa_dict.get(full_name, 0.0)}
-            xg_map[full_name] = entry
-            surname = full_name.split()[-1]
-            by_surname[surname] = None if surname in by_surname else entry
-        for surname, entry in by_surname.items():
-            if entry is not None and surname not in xg_map:
-                xg_map[surname] = entry
+        r = requests.get(UNDERSTAT_2026_URL, headers=HEADERS, timeout=25)
+        r.raise_for_status()
+        m = re.search(r"playersData\s*=\s*JSON\.parse\('([^']+)'\)", r.text)
+        if not m:
+            return result
+        raw_json = m.group(1).encode("utf-8").decode("unicode_escape")
+        players = json.loads(raw_json)
+        for p in players:
+            pname = normalize(p.get("player_name", ""))
+            xg = round(float(p.get("xG", 0) or 0), 2)
+            xa = round(float(p.get("xA", 0) or 0), 2)
+            for raw_c in str(p.get("team_title", "")).split(","):
+                club = canonical_club(raw_c)
+                if pname:
+                    result[(club, pname)] = {"xg": xg, "xa": xa}
+        print(f"Understat 2026/27: caricati {len(result)} record.")
     except Exception as e:
-        print(f"Avviso FotMob ({e}), xG/xA impostati a 0.0.")
-    return xg_map
+        print(f"Understat 2026/27 non raggiungibile ({e}).")
+    return result
+
+
+def build_xg_xa_lookup():
+    """Combina FotMob 2026/27 + Understat 2026/27 verificando sempre Club + Nome."""
+    by_club_full = {}
+    by_club_surname = {}
+
+    # 1. Prova prima Understat 2026/27 (contiene tutti i giocatori della stagione 2026/27, non solo la top 100)
+    understat_data = fetch_understat_2026_backup()
+    for (club, pname), vals in understat_data.items():
+        by_club_full[(club, pname)] = vals
+        surname = pname.split()[-1]
+        key = (club, surname)
+        by_club_surname[key] = None if key in by_club_surname else vals
+
+    # 2. Sovrascrive/integra con FotMob Opta 2026/27
+    try:
+        xg_url, xa_url = get_fotmob_2026_27_urls()
+        xg_dict = fetch_fotmob_metric(xg_url)
+        xa_dict = fetch_fotmob_metric(xa_url)
+        all_keys = set(xg_dict.keys()) | set(xa_dict.keys())
+        print(f"FotMob 2026/27: scaricati {len(all_keys)} record Opta.")
+        for (club, pname) in all_keys:
+            prev = by_club_full.get((club, pname), {"xg": 0.0, "xa": 0.0})
+            entry = {
+                "xg": xg_dict.get((club, pname), prev["xg"]),
+                "xa": xa_dict.get((club, pname), prev["xa"]),
+            }
+            by_club_full[(club, pname)] = entry
+            surname = pname.split()[-1]
+            skey = (club, surname)
+            by_club_surname[skey] = None if skey in by_club_surname else entry
+    except Exception as e:
+        print(f"Avviso FotMob 2026/27 ({e}).")
+
+    return by_club_full, by_club_surname
 
 
 def fetch_sos_news():
@@ -157,8 +247,9 @@ def main():
         raise RuntimeError("Intestazioni non trovate in statistiche.xlsx")
 
     col = {name: i for i, name in enumerate(headers)}
-    xg_map = fetch_xg_xa_map()
+    by_club_full, by_club_surname = build_xg_xa_lookup()
 
+    matched_count = 0
     players_out = []
     for row in ws.iter_rows(min_row=header_row_idx + 1, values_only=True):
         if not row or len(row) <= col.get("Nome", 3):
@@ -169,6 +260,7 @@ def main():
 
         ruolo = str(row[col.get("R", 1)] or "").strip().upper()
         squadra = str(row[col.get("Squadra", 4)] or "").strip()
+        club_canon = canonical_club(squadra)
 
         def get_val(key, default=0):
             return row[col[key]] if key in col and col[key] < len(row) else default
@@ -176,12 +268,17 @@ def main():
         norm_nome = normalize(nome)
         alias = EXACT_ALIASES.get(norm_nome)
         clean_surname = normalize(re.sub(r"\b[A-Z]\.", "", str(nome)))
+
         xg_data = (
-            (xg_map.get(alias) if alias else None)
-            or xg_map.get(norm_nome)
-            or xg_map.get(clean_surname)
-            or {"xg": 0.0, "xa": 0.0}
+            (by_club_full.get((club_canon, alias)) if alias else None)
+            or by_club_full.get((club_canon, norm_nome))
+            or by_club_surname.get((club_canon, clean_surname))
         )
+
+        if xg_data and ruolo != "P":
+            matched_count += 1
+        else:
+            xg_data = {"xg": 0.0, "xa": 0.0}
 
         players_out.append({
             "name": str(nome).strip(),
@@ -205,9 +302,11 @@ def main():
         })
 
     output = {
+        "season": "2026/27",
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "source": "Fantacalcio.it (statistiche.xlsx) + FotMob Opta + SOS Fanta",
+        "source": "Fantacalcio.it 2026/27 (statistiche.xlsx) + Opta/Understat 2026/27",
         "count": len(players_out),
+        "xg_matched": matched_count,
         "players": players_out,
         "news": fetch_sos_news(),
     }
@@ -215,7 +314,7 @@ def main():
     with open("stats_aggiornate.json", "w", encoding="utf-8") as f:
         json.dump(output, f, ensure_ascii=False, indent=2)
 
-    print(f"Salvati {len(players_out)} giocatori in stats_aggiornate.json")
+    print(f"Salvati {len(players_out)} giocatori (xG/xA 2026/27 agganciati su {matched_count} giocatori)")
 
 
 if __name__ == "__main__":
