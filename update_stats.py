@@ -1,23 +1,22 @@
 import json
 import re
 import unicodedata
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
-from io import BytesIO
 import openpyxl
 import requests
 
-FANTACALCIO_URL = "https://www.fantacalcio.it/api/v1/Excel/stats/21/1"
-# Endpoint FotMob Serie A (leagueId=55) per Expected Goals e Expected Assists Opta
 FOTMOB_XG_URL = "https://data.fotmob.com/stats/55/season/23819/expected_goals.json"
 FOTMOB_XA_URL = "https://data.fotmob.com/stats/55/season/23819/expected_assists.json"
 FOTMOB_LEAGUE_URL = "https://www.fotmob.com/api/leagues?id=55"
+SOS_RSS_URL = "https://www.sosfanta.com/feed/"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
 }
 
-# Disambiguazione omonimi Fantacalcio -> Nome completo FotMob/Opta
+# Disambiguazione omonimi Fantacalcio -> FotMob/Opta
 EXACT_ALIASES = {
     "thuram": "marcus thuram",
     "thuram k": "khephren thuram",
@@ -52,74 +51,79 @@ def normalize(text):
     return re.sub(r"[^a-z0-9 ]", "", text.lower()).strip()
 
 
-def resolve_fotmob_stat_urls():
-    """Recupera dinamicamente gli URL aggiornati delle classifiche xG e xA della stagione corrente su FotMob."""
+def resolve_fotmob_urls():
     try:
-        resp = requests.get(FOTMOB_LEAGUE_URL, headers=HEADERS, timeout=20)
-        resp.raise_for_status()
-        data = resp.json()
-        xg_url, xa_url = None, None
-        for group in data.get("stats", {}).get("players", []):
-            header = str(group.get("header", "")).lower()
-            fetch_url = group.get("fetchAllUrl")
-            if not fetch_url:
+        r = requests.get(FOTMOB_LEAGUE_URL, headers=HEADERS, timeout=20)
+        r.raise_for_status()
+        data = r.json()
+        xg_u, xa_u = None, None
+        for g in data.get("stats", {}).get("players", []):
+            h = str(g.get("header", "")).lower()
+            u = g.get("fetchAllUrl")
+            if not u:
                 continue
-            if "expected goals" in header and "90" not in header and "against" not in header:
-                xg_url = fetch_url
-            elif "expected assists" in header and "90" not in header:
-                xa_url = fetch_url
-        if xg_url and xa_url:
-            return xg_url, xa_url
-    except Exception as e:
-        print(f"Avviso risoluzione dinamica FotMob ({e}), uso URL di fallback.")
+            if "expected goals" in h and "90" not in h and "against" not in h:
+                xg_u = u
+            elif "expected assists" in h and "90" not in h:
+                xa_u = u
+        if xg_u and xa_u:
+            return xg_u, xa_u
+    except Exception:
+        pass
     return FOTMOB_XG_URL, FOTMOB_XA_URL
 
 
 def fetch_fotmob_metric(url):
-    """Estrae una mappa {nome_normalizzato: valore_float} da una tabella statistiche FotMob."""
-    result = {}
-    resp = requests.get(url, headers=HEADERS, timeout=20)
-    resp.raise_for_status()
-    payload = resp.json()
-    top_lists = payload.get("TopLists", [])
-    if not top_lists:
-        return result
-    for item in top_lists[0].get("StatList", []):
+    res = {}
+    r = requests.get(url, headers=HEADERS, timeout=20)
+    r.raise_for_status()
+    top = r.json().get("TopLists", [])
+    if not top:
+        return res
+    for item in top[0].get("StatList", []):
         pname = normalize(item.get("ParticipantName", ""))
         val = round(float(item.get("StatValue", 0) or 0), 2)
         if pname:
-            result[pname] = val
-    return result
+            res[pname] = val
+    return res
 
 
 def fetch_xg_xa_map():
-    """Scarica xG e xA reali (Opta via FotMob) per tutti i giocatori della Serie A."""
     xg_map = {}
     try:
-        xg_url, xa_url = resolve_fotmob_stat_urls()
-        xg_dict = fetch_fotmob_metric(xg_url)
-        xa_dict = fetch_fotmob_metric(xa_url)
+        xg_u, xa_u = resolve_fotmob_urls()
+        xg_dict = fetch_fotmob_metric(xg_u)
+        xa_dict = fetch_fotmob_metric(xa_u)
         all_names = set(xg_dict.keys()) | set(xa_dict.keys())
-
         by_surname = {}
         for full_name in all_names:
             entry = {"xg": xg_dict.get(full_name, 0.0), "xa": xa_dict.get(full_name, 0.0)}
             xg_map[full_name] = entry
             surname = full_name.split()[-1]
-            # Registra per cognome solo se non ambiguo
-            if surname in by_surname:
-                by_surname[surname] = None
-            else:
-                by_surname[surname] = entry
-
+            by_surname[surname] = None if surname in by_surname else entry
         for surname, entry in by_surname.items():
             if entry is not None and surname not in xg_map:
                 xg_map[surname] = entry
-
-        print(f"Scaricati xG/xA reali da FotMob per {len(all_names)} giocatori.")
     except Exception as e:
-        print(f"Avviso FotMob non disponibile ({e}), xG/xA impostati a 0.0.")
+        print(f"Avviso FotMob ({e}), xG/xA impostati a 0.0.")
     return xg_map
+
+
+def fetch_sos_news():
+    news = []
+    try:
+        r = requests.get(SOS_RSS_URL, headers=HEADERS, timeout=15)
+        r.raise_for_status()
+        root = ET.fromstring(r.content)
+        for item in root.findall(".//item")[:15]:
+            title = item.findtext("title", "").strip()
+            link = item.findtext("link", "").strip()
+            pub = item.findtext("pubDate", "").strip()
+            if title:
+                news.append({"title": title, "link": link, "date": pub})
+    except Exception as e:
+        print(f"Avviso SOS Fanta RSS ({e}).")
+    return news
 
 
 def parse_float(val):
@@ -150,7 +154,7 @@ def main():
             break
 
     if not header_row_idx:
-        raise RuntimeError("Intestazioni non trovate nel file Excel di Fantacalcio.it")
+        raise RuntimeError("Intestazioni non trovate in statistiche.xlsx")
 
     col = {name: i for i, name in enumerate(headers)}
     xg_map = fetch_xg_xa_map()
@@ -202,8 +206,10 @@ def main():
 
     output = {
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "source": "Fantacalcio.it (statistiche.xlsx) + FotMob Opta + SOS Fanta",
         "count": len(players_out),
         "players": players_out,
+        "news": fetch_sos_news(),
     }
 
     with open("stats_aggiornate.json", "w", encoding="utf-8") as f:
