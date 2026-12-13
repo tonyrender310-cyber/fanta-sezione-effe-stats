@@ -1,9 +1,9 @@
 name: Aggiorna Statistiche Fantacalcio
 
 on:
-  schedule:
-    # Ogni lunedì e venerdì alle 08:00 UTC (09:00 ora italiana)
-    - cron: '0 8 * * 1,5'
+  push:
+    paths:
+      - 'statistiche.xlsx'
   workflow_dispatch:
 
 permissions:
@@ -32,5 +32,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add stats_aggiornate.json
-          git diff --staged --quiet || git commit -m "Aggiornamento automatico statistiche"
+          git diff --staged --quiet || git commit -m "Aggiornamento voti ufficiali + xG/xA"
           git push
