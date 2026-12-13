@@ -137,10 +137,7 @@ def parse_int(val):
 
 
 def main():
-    resp = requests.get(FANTACALCIO_URL, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
-
-    wb = openpyxl.load_workbook(BytesIO(resp.content), data_only=True)
+    wb = openpyxl.load_workbook("statistiche.xlsx", data_only=True)
     ws = wb.active
 
     header_row_idx = None
